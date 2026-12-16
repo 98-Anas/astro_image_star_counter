@@ -48,8 +48,8 @@ The core problem is well suited to parallel computing because:
 Each phase includes a `*_results/` folder with example outputs and visualizations. Open the folders below to inspect result images and diagnostics.
 
 - [`phases/phase1_results/`](phases/phase1_results/) — initial run outputs and screenshots
-- [`phases/phase2_results/`](phases/phase2_results/) — optimized-run outputs (empty if not generated)
-- [`phases/phase3_results/`](phases/phase3_results/) — advanced-run outputs (empty if not generated)
+
+Phases 2 and 3 have no saved result images yet.
 
 ## How the project evolves
 1. **Phase 1 — Foundation**: the original MPI implementation that reads the image on rank 0, distributes row chunks, thresholds locally, and reduces star counts.
@@ -60,6 +60,13 @@ Each phase includes a `*_results/` folder with example outputs and visualization
 ### Recommended setup
 Follow [`prerequisites_installation.md`](prerequisites_installation.md) to create a Conda environment and install MPI.
 
+On a single machine with Open MPI installed (`sudo apt install openmpi-bin libopenmpi-dev`), [uv](https://docs.astral.sh/uv/) can set up the Python side from `pyproject.toml` instead:
+```bash
+uv sync
+uv run pytest            # unit tests plus small mpirun checks
+uv run mpirun -n 4 python code_optimization/advanced_star_counter.py path/to/image.tif --count stars
+```
+
 ### Run the optimized version
 ```bash
 mpirun -n 4 python code_optimization/optimized_star_counter.py
@@ -69,6 +76,7 @@ mpirun -n 4 python code_optimization/optimized_star_counter.py
 ```bash
 mpirun -n 4 python code_optimization/advanced_star_counter.py path/to/heic1502a.tif --halo 30 --threshold-constant 0
 ```
+By default this counts bright pixels, like the earlier phases. Add `--count stars` to count connected bright regions, one per star (threshold constant -20 unless you set one).
 
 ### Run the original version
 ```bash
@@ -96,7 +104,7 @@ Then follow the phase progression:
 ## Next steps
 Future extensions could include:
 - GPU acceleration for thresholding
-- more sophisticated star segmentation beyond binary thresholding
+- more sophisticated star segmentation beyond thresholding and connected regions
 - integration with job schedulers for larger multi-node clusters
 
 ## Social / Posts

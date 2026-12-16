@@ -1,6 +1,8 @@
 # Optimized MPI star counter code from documentation
 # This version uses Python 3, correct Scatterv usage, and robust validation.
 
+import sys
+
 import numpy as np
 import cv2
 from mpi4py import MPI
@@ -47,8 +49,15 @@ def main():
         img = cv2.imread(IMAGE_PATH, cv2.IMREAD_GRAYSCALE)
         t2 = MPI.Wtime()
 
+        # Every other rank is already waiting in Scatterv, so a plain exception here
+        # would leave them hanging. Abort the whole job instead.
         if img is None:
-            raise FileNotFoundError(f"Image not found at path: {IMAGE_PATH}")
+            print(f"Image not found at path: {IMAGE_PATH}", file=sys.stderr, flush=True)
+            comm.Abort(1)
+        if img.shape != (TOTAL_ROWS, TOTAL_COLS):
+            print(f"Expected a {TOTAL_ROWS} x {TOTAL_COLS} image, got {img.shape[0]} x {img.shape[1]}. "
+                  "Use advanced_star_counter.py for other sizes.", file=sys.stderr, flush=True)
+            comm.Abort(1)
 
         print(f"Time taken to read image: {t2 - t1:.4f} sec")
         a = np.ascontiguousarray(img, dtype=np.uint8)  # Ensure C-contiguous layout

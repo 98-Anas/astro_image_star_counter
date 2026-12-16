@@ -2,6 +2,7 @@ import sys
 import os
 import math
 import argparse
+import tempfile
 import numpy as np
 import cv2
 from mpi4py import MPI
@@ -109,41 +110,61 @@ def compute_block_size(total_rows, total_cols):
 # Image I/O
 # ---------------------------------------------------------------------------
 
-def read_image_shape(image_path):
+def read_image(image_path):
     """
-    Read only the image dimensions without loading pixel data into RAM.
-    Uses OpenCV to decode the header, then discards the pixel buffer.
-    Returns (total_rows, total_cols).
+    Decode the image once as 8-bit grayscale.
+
+    OpenCV has no header-only read, so the shape comes from this same decode
+    rather than from a second full read. Returns None when the file is missing
+    or cannot be decoded.
     """
-    probe = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
-    if probe is None:
-        raise FileNotFoundError(f"Cannot open image: {image_path}")
-    return probe.shape
+    return cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
 
 
-def load_image_as_memmap(image_path, total_rows, total_cols, tmp_dir=None):
+def to_memmap(image, tmp_dir=None):
     """
-    Load a grayscale image into a memory-mapped NumPy array on disk.
+    Copy a decoded image into a read-only memory-mapped file and return
+    (memmap, path).
 
-    This avoids holding the full image in heap RAM. The OS pages in only
-    the data that is actually accessed during the scatter operation.
-
-    Returns a read-only uint8 memmap array of shape (total_rows, total_cols).
+    Once the caller drops its reference to the decoded array, the send loop
+    pages rows in from disk as it slices them, so rank 0 holds one decoded copy
+    only while loading, not for the whole distribution phase. The caller
+    deletes the file at `path` when the sends are done.
     """
-    raw = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
-    if raw is None:
-        raise FileNotFoundError(f"Cannot open image: {image_path}")
+    fd, mmap_path = tempfile.mkstemp(prefix="astro_mmap_", suffix=".dat", dir=tmp_dir)
+    os.close(fd)
+    writable = np.memmap(mmap_path, dtype=np.uint8, mode="w+", shape=image.shape)
+    writable[:] = image
+    writable.flush()
+    del writable
+    return np.memmap(mmap_path, dtype=np.uint8, mode="r", shape=image.shape), mmap_path
 
-    if tmp_dir is None:
-        tmp_dir = os.path.abspath(os.path.dirname(__file__))
 
-    mmap_path = os.path.join(tmp_dir, "_astro_mmap.dat")
-    mmap_array = np.memmap(mmap_path, dtype=np.uint8, mode="w+",
-                           shape=(total_rows, total_cols))
-    mmap_array[:] = raw
-    mmap_array.flush()
-    return np.memmap(mmap_path, dtype=np.uint8, mode="r",
-                     shape=(total_rows, total_cols))
+# ---------------------------------------------------------------------------
+# Counting
+# ---------------------------------------------------------------------------
+
+def count_bright_pixels(thresh, core_start, core_end):
+    """Count pixels marked bright (255) in the core rows."""
+    return np.int64(np.count_nonzero(thresh[core_start:core_end, :] == 255))
+
+
+def count_stars(thresh, core_start, core_end, min_area=1):
+    """
+    Count connected bright regions (stars) whose centroid lies in the core rows.
+
+    The block includes halo rows, so a star that straddles a chunk boundary is
+    seen whole by both neighbours; owning it by its centroid row means exactly
+    one of them counts it, as long as the halo is at least as tall as the
+    largest star.
+    """
+    n, _, stats, centroids = cv2.connectedComponentsWithStats(thresh, connectivity=8)
+    if n <= 1:
+        return np.int64(0)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    rows = centroids[1:, 1]
+    owned = (rows >= core_start) & (rows < core_end) & (areas >= min_area)
+    return np.int64(np.count_nonzero(owned))
 
 
 # ---------------------------------------------------------------------------
@@ -168,28 +189,53 @@ def main():
         help="Number of overlap rows on each chunk boundary (default: 30)."
     )
     parser.add_argument(
-        "--threshold-constant", type=int, default=0,
-        help="Constant subtracted from local mean in adaptive threshold (default: 0)."
+        "--threshold-constant", type=int, default=None,
+        help="Constant subtracted from the local mean in the adaptive threshold. "
+             "Default: 0 for --count pixels, -20 for --count stars (a star must be "
+             "20 levels brighter than its surroundings)."
+    )
+    parser.add_argument(
+        "--count", choices=("pixels", "stars"), default="pixels",
+        help="What to count: bright pixels (default, as in the earlier phases) or "
+             "connected bright regions, one per star."
+    )
+    parser.add_argument(
+        "--min-area", type=int, default=1,
+        help="With --count stars, ignore regions smaller than this many pixels (default: 1)."
+    )
+    parser.add_argument(
+        "--tmp-dir", default=None,
+        help="Folder for the temporary memory-mapped copy of the image (default: system temp)."
     )
     args = parser.parse_args()
     image_path = args.image_path
-    halo = args.halo
+    halo = max(0, args.halo)
+    count_mode = args.count
     C_constant = args.threshold_constant
+    if C_constant is None:
+        C_constant = -20 if count_mode == "stars" else 0
 
+    # Rank 0 decodes the image once. A shape of (0, 0) tells every rank that it
+    # could not be read, so they all stop instead of waiting forever for data.
     shape_buf = np.zeros(2, dtype=np.int64)
+    image = None
 
     if rank == 0:
         t_io_start = MPI.Wtime()
-        total_rows, total_cols = read_image_shape(image_path)
+        image = read_image(image_path)
         t_io_end = MPI.Wtime()
-        print(f"[Rank 0] Image dimensions: {total_rows} rows x {total_cols} cols")
-        print(f"[Rank 0] Image header read time: {t_io_end - t_io_start:.4f} sec")
-        shape_buf[0] = total_rows
-        shape_buf[1] = total_cols
+        if image is None:
+            print(f"[Rank 0] Cannot open image: {image_path}", file=sys.stderr)
+        else:
+            shape_buf[:] = image.shape
+            print(f"[Rank 0] Image dimensions: {image.shape[0]} rows x {image.shape[1]} cols")
+            print(f"[Rank 0] Image read time: {t_io_end - t_io_start:.4f} sec")
 
     comm.Bcast(shape_buf, root=0)
     total_rows = int(shape_buf[0])
     total_cols = int(shape_buf[1])
+    if total_rows == 0 or total_cols == 0:
+        sys.exit(1)
 
     row_counts, displacements, active_procs = compute_distribution(total_rows, size)
 
@@ -198,6 +244,16 @@ def main():
             f"[Warning] {size} processes launched but image has only {total_rows} rows. "
             f"{size - active_procs} process(es) will be idle."
         )
+
+    block_size = compute_block_size(total_rows, total_cols)
+    # The halo must cover half the threshold window, or rows near a chunk edge
+    # are thresholded against a different neighbourhood than in a single pass.
+    min_halo = block_size // 2
+    if halo < min_halo:
+        if rank == 0:
+            print(f"[Rank 0] Raising halo from {halo} to {min_halo} rows to cover "
+                  f"the {block_size}-pixel threshold window.")
+        halo = min_halo
 
     my_row_count = row_counts[rank]
     is_idle = (my_row_count == 0)
@@ -212,36 +268,39 @@ def main():
         core_start = 0
         core_end = 0
 
-    block_size = compute_block_size(total_rows, total_cols)
     if rank == 0:
         print(f"[Rank 0] Computed adaptive threshold block size: {block_size}")
 
     w_start = MPI.Wtime()
 
-    full_image = None
     if rank == 0:
         t_load_start = MPI.Wtime()
-        full_image = load_image_as_memmap(image_path, total_rows, total_cols)
+        full_image, mmap_path = to_memmap(image, args.tmp_dir)
+        del image  # from here rows are paged in from the mapped file
         t_load_end = MPI.Wtime()
         print(f"[Rank 0] Memory-mapped image load time: {t_load_end - t_load_start:.4f} sec")
 
-        for dest in range(1, size):
-            if row_counts[dest] == 0:
-                continue
-            d_fetch_start, d_fetch_end, _, _ = compute_overlap_bounds(
-                dest, total_rows, row_counts, displacements, halo
-            )
-            chunk = np.ascontiguousarray(
-                full_image[d_fetch_start:d_fetch_end, :], dtype=np.uint8
-            )
-            comm.Send(chunk, dest=dest, tag=dest)
+        try:
+            for dest in range(1, size):
+                if row_counts[dest] == 0:
+                    continue
+                d_fetch_start, d_fetch_end, _, _ = compute_overlap_bounds(
+                    dest, total_rows, row_counts, displacements, halo
+                )
+                chunk = np.ascontiguousarray(
+                    full_image[d_fetch_start:d_fetch_end, :], dtype=np.uint8
+                )
+                comm.Send(chunk, dest=dest, tag=dest)
 
-        if not is_idle:
-            local_chunk = np.ascontiguousarray(
-                full_image[fetch_start:fetch_end, :], dtype=np.uint8
-            )
-        else:
-            local_chunk = None
+            if not is_idle:
+                local_chunk = np.ascontiguousarray(
+                    full_image[fetch_start:fetch_end, :], dtype=np.uint8
+                )
+            else:
+                local_chunk = None
+        finally:
+            del full_image
+            os.remove(mmap_path)
 
     else:
         if not is_idle:
@@ -264,13 +323,15 @@ def main():
             C=C_constant
         )
 
-        core_thresh = local_thresh[core_start:core_end, :]
-        local_star_count = np.int64(np.count_nonzero(core_thresh == 255))
+        if count_mode == "stars":
+            local_star_count = count_stars(local_thresh, core_start, core_end, args.min_area)
+        else:
+            local_star_count = count_bright_pixels(local_thresh, core_start, core_end)
 
     t_compute_end = MPI.Wtime()
     compute_time = t_compute_end - t_compute_start
 
-    print(f"[Rank {rank}] Local star count: {local_star_count} "
+    print(f"[Rank {rank}] Local {count_mode} count: {local_star_count} "
           f"| Compute time: {compute_time:.4f} sec")
 
     total_star_count = comm.allreduce(local_star_count, op=MPI.SUM)
@@ -293,7 +354,9 @@ def main():
         print(f"  MPI processes   : {size} ({active_procs} active)")
         print(f"  Block size used : {block_size}")
         print(f"  Halo rows       : {halo}")
-        print(f"  Total stars     : {total_star_count}")
+        label = "Total stars" if count_mode == "stars" else "Bright pixels"
+        print(f"  {label:<16}: {total_star_count}")
+        print(f"  Threshold C     : {C_constant}")
         print(f"  Wall time       : {total_wall_time:.4f} sec")
         print(f"  Compute times   : min={min_t:.4f}s  max={max_t:.4f}s  avg={avg_t:.4f}s")
         print(f"  Load imbalance  : {imbalance_pct:.1f}%")

@@ -1,0 +1,21 @@
+[project]
+name = "astro-image-star-counter"
+version = "0.1.0"
+description = "Count bright star-like points in large astronomical images with MPI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python-headless>=4.8",
+    "mpi4py>=3.1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["code_optimization"]
+testpaths = ["tests"]
